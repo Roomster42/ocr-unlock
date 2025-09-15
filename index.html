@@ -84,7 +84,7 @@
     const codesParam = urlParams.get('codes');
     const LEVELS = codesParam
       ? codesParam.split(',').map(s => s.trim())
-      : ["1234", "5601", "9090"]; // default demo
+      : ["5065587 55647854", "1234567", "987654"]; // demo
 
     const els = {
       level: document.getElementById('level'),
@@ -235,13 +235,23 @@
       const worker = await Tesseract.createWorker('eng', 1);
       try {
         await worker.setParameters({
-          tessedit_char_whitelist: '0123456789',
+          tessedit_char_whitelist: '0123456789Tt',
           classify_bln_numeric_mode: '1'
         });
         const { data } = await worker.recognize(canvasEl);
         let txt = (data && data.text) ? data.text : '';
-        txt = txt.replace(/[^\d]/g, '');
-        return txt;
+        txt = txt.toUpperCase().replace(/\s+/g, ' ').trim();
+
+        // Trova "32T" e numeri dopo
+        const idx = txt.indexOf("32T");
+        if (idx === -1) return '';
+
+        const after = txt.slice(idx + 3);
+        const nums = after.match(/\d+/g);
+        if (!nums) return '';
+
+        const selected = nums.slice(0, 2);
+        return selected.join(' ');
       } finally {
         await worker.terminate();
       }
