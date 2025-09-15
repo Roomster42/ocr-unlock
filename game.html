@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OCR Unlock</title>
+  <style>
+    :root { --accent: #0b7; }
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0a0a0a; color: #eee; }
+    header { padding: 12px 16px; background: #111; border-bottom: 1px solid #222; }
+    h1 { font-size: 18px; margin: 0; }
+    main { padding: 16px; display: grid; gap: 16px; max-width: 720px; margin: 0 auto; }
+    .video-wrap { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid #222; }
+    video { width: 100%; height: auto; display: block; }
+    .overlay { position: absolute; inset: 0; pointer-events: none; }
+    .roi { position: absolute; left: 10%; right: 10%; top: 35%; height: 30%;
+           border: 2px dashed rgba(255,255,255,.5); border-radius: 8px; }
+    .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    button, input[type="file"] {
+      appearance: none; border: 0; background: var(--accent); color: #001b12;
+      padding: 12px 16px; border-radius: 10px; font-weight: 700; cursor: pointer;
+    }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+    input[type="file"] { background: #49c; color: #fff; }
+    .muted { color: #aaa; font-size: 14px; }
+    .status { padding: 12px; border: 1px solid #1f1f1f; border-radius: 10px; background: #121212; }
+    .ok { color: #7CFC7C; }
+    .err { color: #ff8b8b; }
+    .hint { font-size: 14px; color: #ccc; }
+    canvas { display:none; }
+    .level { font-weight: 700; }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <header><h1>OCR Unlock</h1></header>
+  <main>
+    <div class="status">
+      <div>Livello: <span id="level" class="level">?</span> / 13</div>
+      <div>Codice atteso: <span id="expected" class="code">---</span></div>
+    </div>
+
+    <div class="video-wrap">
+      <video id="video" autoplay playsinline></video>
+      <div class="overlay"><div class="roi"></div></div>
+    </div>
+
+    <div class="controls">
+      <button id="startBtn">Avvia fotocamera</button>
+      <button id="snapBtn" disabled>Scatta &amp; Verifica</button>
+      <input type="file" id="fileInput" accept="image/*" />
+      <div id="progress" class="muted">Pronto.</div>
+    </div>
+
+    <p class="hint">
+      Allinea il codice nel riquadro tratteggiato o carica una foto esistente.
+    </p>
+
+    <div id="result" class="status"></div>
+
+    <canvas id="canvas"></canvas>
+  </main>
+
+  <script src="https://unpkg.com/tesseract.js@5.1.0/dist/tesseract.min.js"></script>
+  <script>
+    const els = {
+      level: document.getElementById('level'),
+      expected: document.getElementById('expected'),
+      video: document.getElementById('video'),
+      canvas: document.getElementById('canvas'),
+      startBtn: document.getElementById('startBtn'),
+      snapBtn: document.getElementById('snapBtn'),
+      fileInput: document.getElementById('fileInput'),
+      progress: document.getElementById('progress'),
+      result: document.getElementById('result')
+    };
+
+    // Leggi parametro livello da URL
+    const params = new URLSearchParams(location.search);
+    const levelIndex = parseInt(params.get("level") || "1", 10) - 1;
+
+    let LEVELS = [];
+
+    // Carica codici da levels.json
+    fetch("levels.json")
+      .then(r => r.json())
+      .then(data => {
+        LEVELS = data.levels;
+        if (levelIndex < 0 || levelIndex >= LEVELS.length) {
+          els.result.innerHTML = "<div class='err'>Livello non valido.</div>";
+          return;
+        }
+        els.level.textContent = (levelIndex + 1);
+        els.expected.textContent = LEVELS[levelIndex];
+      });
+
+    // Avvio fotocamera
+    els.startBtn.addEventListener('click', async () => {
+      try {
+        els.progress.textContent = "Richiesta accesso fotocamera…";
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" } }, audio: false
+        });
+        els.video.srcObject = stream;
+        await els.video.play();
+        els.snapBtn.disabled = false;
+        els.progress.textContent = "Fotocamera avviata. Allinea e scatta.";
+      } catch (err) {
+        console.error(err);
+        els.progress.textContent = "Errore accesso fotocamera.";
+      }
+    });
+
+    // Scatto e OCR
+    els.snapBtn.addEventListener('click', async () => {
+      els.snapBtn.disabled = true;
+      els.progress.textContent = "Elaborazione…";
+      try {
+        const { roiCanvas } = captureROI();
+        const digits = await ocrDigits(roiCanvas);
+        checkCode(digits);
+      } finally {
+        els.snapBtn.disabled = false;
+      }
+    });
+
+    // Caricamento immagine
+    els.fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      els.progress.textContent = "Elaboro immagine caricata…";
+      const img = new Image();
+      img.onload = async () => {
+        const canvas = els.canvas;
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        const { roiCanvas } = captureROIFromCanvas(canvas);
+        const digits = await ocrDigits(roiCanvas);
+        checkCode(digits);
+      };
+      img.src = URL.createObjectURL(file);
+    });
+
+    function captureROI() {
+      const video = els.video;
+      const canvas = els.canvas;
+      const vw = video.videoWidth, vh = video.videoHeight;
+      canvas.width = vw;
+      canvas.height = vh;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, vw, vh);
+      return processROI(canvas);
+    }
+    function captureROIFromCanvas(sourceCanvas) {
+      return processROI(sourceCanvas);
+    }
+    function processROI(sourceCanvas) {
+      const vw = sourceCanvas.width, vh = sourceCanvas.height;
+      const ctx = sourceCanvas.getContext('2d');
+      const rx = 0.10 * vw, rw = 0.80 * vw, ry = 0.35 * vh, rh = 0.30 * vh;
+      const roiCanvas = document.createElement('canvas');
+      roiCanvas.width = rw; roiCanvas.height = rh;
+      const rctx = roiCanvas.getContext('2d');
+      const tmp = ctx.getImageData(rx, ry, rw, rh);
+      const data = tmp.data;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i+1], b = data[i+2];
+        let y = 0.299*r + 0.587*g + 0.114*b;
+        y = (y - 128) * 1.25 + 128;
+        const v = y > 140 ? 255 : 0;
+        data[i] = data[i+1] = data[i+2] = v;
+      }
+      rctx.putImageData(tmp, 0, 0);
+      return { roiCanvas };
+    }
+
+    async function ocrDigits(canvasEl) {
+      const worker = await Tesseract.createWorker('eng', 1);
+      try {
+        await worker.setParameters({
+          tessedit_char_whitelist: '0123456789Tt',
+          classify_bln_numeric_mode: '1'
+        });
+        const { data } = await worker.recognize(canvasEl);
+        let txt = (data && data.text) ? data.text : '';
+        txt = txt.toUpperCase().replace(/\s+/g, ' ').trim();
+
+        const idx = txt.indexOf("32T");
+        if (idx === -1) return '';
+        const after = txt.slice(idx + 3);
+        const nums = after.match(/\d+/g);
+        if (!nums) return '';
+        if (nums.length >= 2) return nums[0] + " " + nums[1];
+        return nums[0];
+      } finally {
+        await worker.terminate();
+      }
+    }
+
+    function checkCode(digits) {
+      const expected = LEVELS[levelIndex];
+      let html = `<div>Letto: <span class="code">${digits || '(vuoto)'}</span></div>`;
+      if (digits === expected) {
+        html += `<div class="ok">✅ Corretto! Livello completato.</div>`;
+      } else {
+        html += `<div class="err">❌ Non coincide. Riprova.</div>`;
+      }
+      els.result.innerHTML = html;
+    }
+  </script>
+</body>
+</html>
